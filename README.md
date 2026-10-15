@@ -1,95 +1,238 @@
 # mDNS Gateway
 
-将内网服务映射为 `media.local` 这样的地址，并通过同一进程管理 mDNS、SQLite 和 OpenResty。Web 管理界面由 Vue 3 构建，后端为 Go。站点支持 HTTP、WebSocket 和 SSH 转发。
+**简体中文** | [English](README.en.md)
 
-## 架构与目录
+为内网服务提供易记的 `.local` 域名，支持 HTTP、WebSocket 和 SSH 转发。
 
-```text
-backend/cmd/mdns-gateway/       进程入口、CLI 与内嵌前端
-backend/internal/api/           HTTP 路由、鉴权边界与统一响应
-backend/internal/auth/          TOTP、恢复码、内存 Session、IP 封禁
-backend/internal/sites/         站点领域模型和跨组件编排
-backend/internal/mdns/          局域网发现、应答和冲突监测
-backend/internal/openresty/     完整配置生成、候选验证、原子发布和回退
-backend/internal/database/      SQLite 建库和表定义
-backend/internal/config/        部署参数
-build/                          本地测试镜像构建入口
-web/                    Vue 3 管理界面
-deploy/                 host 网络 Compose 示例
-scripts/                本地验证脚本
-```
+通过 Web 界面统一管理站点、mDNS 广播和 OpenResty 配置，适用于家庭 NAS、实验室及小型办公局域网。后端采用 Go 和 SQLite，前端采用 Vue 3、TypeScript 和 Pinia。
 
-站点变更通过 `API → Site Service → SQLite / mDNS / OpenResty`。`Site Service` 依赖 mDNS 和发布接口；外部操作可在测试中替换。只对真正的外部边界使用接口，避免把普通业务对象拆成大量抽象。
+[![Build and publish](https://github.com/leapsea/mdns-gateway/actions/workflows/release.yml/badge.svg)](https://github.com/leapsea/mdns-gateway/actions/workflows/release.yml)
 
-## 配置状态
+[快速开始](#快速开始) · [站点使用](#站点使用) · [配置说明](#配置说明) · [账户与数据](#账户与数据) · [常见问题](#常见问题) · [开发与发布](#开发与发布) · [项目结构](#项目结构)
 
-用户保存的是 Desired State。服务先生成**全量** Candidate，调用 `openresty -t` 验证，再切换 `/data/openresty/current` 符号链接并 reload。验证失败时旧 Active 保持不变；reload 失败时把链接切回上一 Release。数据库分别记录 Desired 版本和 Active 对应版本，启动时加载已发布 Release，不会用 SQLite 的最新站点覆盖它。
+## 功能概览
 
-首次启动建立空的 Active Release；随后用户创建站点。删除站点先验证删除后的完整配置，再发布，再删除站点数据。Release 默认保留最近五份，并保护当前和上一份。
+| 功能 | 说明 |
+| --- | --- |
+| 域名访问 | 将 `media.local` 等域名广播到局域网，指向网关地址 |
+| 协议转发 | HTTP / WebSocket 按域名分流；SSH 使用独立监听端口 |
+| 站点管理 | 添加、编辑、停用和删除站点；支持 mDNS 冲突提示 |
+| 访问入口 | 点击站点卡片访问域名；SSH 卡片提供客户端连接链接 |
+| 公开浏览 | 默认进入控制台，未登录可查看站点和运行状态 |
+| 管理认证 | TOTP 验证器登录、一次性恢复码和 IP 失败封禁 |
+| 配置发布 | 发布前验证完整 OpenResty 配置，失败时保留或恢复上一份配置 |
 
-## 本地部署
+## 快速开始
 
-Linux Docker 主机推荐使用 `network_mode: host`，使 mDNS 组播能到达局域网。数据卷保存 `gateway.db`、`master.key` 和 OpenResty Release。本地 Compose 的 Web 后台使用 `:8082`，可通过 `GATEWAY_HTTP_PORT` 调整；直接运行程序的默认端口为 8080。HTTP/WebSocket 代理监听 `:80`，mDNS 使用 UDP 5353。SSH 站点使用创建时指定的网关 TCP 端口，需允许客户端访问该端口。例如网关端口为 2222、域名为 `shell.local` 时，使用 `ssh -p 2222 user@shell.local`。SSH 认证和主机密钥由目标 SSH 服务提供。
+### 1. 准备环境
 
-在 macOS Docker Desktop 上，`network_mode: host` 需要在 Docker Desktop 的 **Settings → Resources → Network → Enable host networking** 单独启用并重启。即使后台可从 Mac 的 `localhost:8082` 打开，仍需在目标局域网验证 mDNS 组播；完整局域网功能优先在原生 Linux Docker 主机验收。遇到容器内 `/health` 正常、Mac 上连接被拒绝时，在客户端运行 `sh scripts/diagnose-network.sh` 并回传输出。
+- Linux 主机，已安装 Docker Engine 和 Docker Compose 插件。
+- 网关与客户端位于同一局域网链路。
+- 网关的 TCP 80、管理端口和 UDP 5353 可用；SSH 站点还需独立 TCP 端口。
 
-```sh
-docker compose -f deploy/compose.yml up --build -d
-curl http://127.0.0.1:8082/health
-```
+Compose 使用 `network_mode: host`，不需要 `ports` 映射。macOS Docker Desktop 的说明见[常见问题](#常见问题)。
 
-打开 `http://<网关IP>:8082/` 默认进入 Dashboard。未登录可浏览站点和运行状态；点击右上角“登录”进入认证，首次使用会在此初始化管理员。登录后右上角显示账户信息，并开放添加、编辑和删除；退出或 Session 失效后继续只读浏览。公开站点列表不包含自定义配置内容，所有写操作及完整配置读取均由后端校验 Session。
-
-首次绑定会显示 TOTP 二维码和只显示一次的恢复码。`master.key` 与数据库一起备份；丢失主密钥后，现有 TOTP 密文无法恢复。请限制 `/data` 的访问权限。
-
-### Ubuntu Docker 部署与 mDNS 排查
-
-这里使用 Ubuntu 上的 Docker Engine。`host` 模式共享主机网络，mDNS 使用真实网卡；不配置 `ports` 映射。[Docker host 网络说明](https://docs.docker.com/engine/network/drivers/host/)
-
-在 Ubuntu 上执行 `ip -4 -br addr`，找出与客户端同一局域网的网卡 IPv4。复制 `deploy/.env.example` 为 `deploy/.env`，填写 `GATEWAY_IPV4`（例如 `192.168.50.30`）和未被占用的 `GATEWAY_HTTP_PORT`，再启动：
+### 2. 下载并配置
 
 ```sh
-cd deploy
-docker compose up --build -d --wait
-docker compose logs --tail=30
+git clone https://github.com/leapsea/mdns-gateway.git
+cd mdns-gateway
+cp deploy/.env.example deploy/.env
+ip -4 -br addr
 ```
 
-启动日志中的 `mdns interface selected` 应显示真实局域网网卡和填写的地址。`media.local` 应解析到这个 Ubuntu 网关地址，再由网关代理到站点中配置的 `192.168.50.21:2030`。
+编辑 `deploy/.env`，填写网关的真实局域网 IPv4 和未被占用的管理端口：
 
-在 Ubuntu 的项目根目录运行：
+```dotenv
+GATEWAY_IPV4=192.168.50.30
+GATEWAY_HTTP_PORT=8082
+```
+
+`GATEWAY_IPV4` 应为网关主机的地址，不能填写 Docker bridge 地址或被代理服务的地址。
+
+### 3. 启动服务
+
+```sh
+docker compose -f deploy/compose.yml up --build -d --wait
+curl --noproxy '*' http://127.0.0.1:8082/health
+```
+
+浏览器打开 `http://<网关IP>:8082/`。首次点击右上角“登录”时，创建管理员并绑定验证器；保存绑定后显示的一次性恢复码。
+
+默认 Compose 从源码构建镜像，数据保存在 `deploy/data/`。服务日志：
+
+```sh
+docker compose -f deploy/compose.yml logs -f --tail=50
+```
+
+## 站点使用
+
+登录后点击“添加站点”，填写名称、域名、协议和目标主机端口。
+
+| 协议 | 示例配置 | 客户端访问方式 |
+| --- | --- | --- |
+| HTTP | `media.local` → `192.168.50.21:2030` | 浏览器打开 `http://media.local/` |
+| WebSocket | `socket.local` → `192.168.50.22:3000` | 应用连接 `ws://socket.local/`；卡片打开 HTTP 入口 |
+| SSH | `shell.local:2222` → `192.168.50.23:22` | `ssh -p 2222 user@shell.local` |
+
+- 域名格式为 `<名称>.local`，解析结果为网关的局域网 IPv4。
+- HTTP / WebSocket 统一使用网关 TCP 80，支持自动生成或自定义 OpenResty 配置。
+- SSH 仅支持自动配置。监听端口需避开 TCP 80、管理端口及其他启用站点的监听端口；认证和主机密钥由目标 SSH 服务提供。
+- 已启用站点的卡片主体可点击。HTTP / WebSocket 在新标签页打开；SSH 使用 `ssh://` 链接，需要系统配置对应客户端。停用站点不提供跳转。
+
+## 配置说明
+
+### Compose 配置
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `GATEWAY_IPV4` | 空 | mDNS 使用的真实局域网 IPv4，多网卡主机应显式设置 |
+| `GATEWAY_HTTP_PORT` | `8082` | 管理界面与 API 端口，同时用于 Compose 健康检查 |
+
+### 程序环境变量
+
+以下为程序默认值。Compose 会将 `GATEWAY_LISTEN` 设置为 `:<GATEWAY_HTTP_PORT>`；其他覆盖项需加入服务的 `environment`。
+
+| 变量 | 程序默认值 | 说明 |
+| --- | --- | --- |
+| `GATEWAY_LISTEN` | `:8080` | 管理界面与 API 监听地址 |
+| `GATEWAY_DATA_DIR` | `/data` | 数据目录 |
+| `GATEWAY_OPENRESTY_BIN` | `openresty` | OpenResty 可执行文件 |
+| `GATEWAY_IPV4` | 空 | mDNS 网卡 IPv4 |
+| `GATEWAY_SESSION_TTL_SECONDS` | `43200` | 会话有效期，单位为秒，默认 12 小时 |
+| `GATEWAY_MDNS_PROBE_SECONDS` | `2` | mDNS 冲突探测超时，单位为秒 |
+
+### 网络端口
+
+| 端口 | 用途 |
+| --- | --- |
+| TCP 80 | HTTP / WebSocket 代理 |
+| TCP 8082 | Compose 默认管理端口，可配置 |
+| UDP 5353 | mDNS 组播 |
+| 每站点指定的 TCP 端口 | SSH 转发 |
+
+## 账户与数据
+
+### 访问权限
+
+未登录用户可以读取站点名称、域名、目标地址和运行状态。登录后开放站点管理与账户信息；写操作和完整站点配置读取均由后端校验会话，公开列表不包含自定义配置内容。
+
+会话仅保存在内存中，服务重启后失效。退出登录或会话失效后，界面恢复只读浏览。
+
+### 验证器恢复
+
+丢失验证器时，可在登录窗口使用一次性恢复码。验证成功后直接绑定新验证器，并生成新的恢复码。
+
+无可用恢复码时，通过 CLI 重置账户的验证器；将 `admin` 替换为实际账户名：
+
+```sh
+docker compose -f deploy/compose.yml exec mdns-gateway mdns-gateway user reset-2fa admin
+```
+
+确认重置后，原 TOTP 和已有会话失效。下次打开登录窗口时，输入账户名即可开始重新绑定。
+
+**CLI 重置后，仅凭账户名即可绑定。** 知道账户名且能访问后台的人也能发起绑定，应在可信网络中执行重置并立即完成绑定。
+
+### 备份与安全边界
+
+- 数据卷包含 `gateway.db`、`master.key` 和 `openresty/` 配置发布记录。
+- 数据库与 `master.key` 应一同备份。丢失密钥后，现有 TOTP 密文无法恢复。
+- 每两次认证失败触发下一等级的 IP 封禁：10、30、60、120、240 分钟，之后倍增，最长七天。成功登录不清零历史；连续七天无新失败后清零。
+- 当前不提供 HTTPS、证书管理或全局限流，管理界面应部署在可信局域网中。
+- 数据库只支持当前表结构，不自动迁移旧库。不兼容时启动报错；重新初始化前需停止服务并移走旧数据库及其 WAL / SHM 文件。
+- 不支持多个网关实例共享同一数据卷。
+
+## 常见问题
+
+### 服务健康，但 `.local` 无法访问
+
+先在网关主机的项目根目录检查容器、上游连通性和域名代理。将示例替换为实际站点：
 
 ```sh
 sh scripts/diagnose-network.sh media.local http://192.168.50.21:2030/
 ```
 
-若绕过解析的代理请求返回 200，但客户端仍不能解析，检查 Ubuntu 防火墙是否允许局域网来源的 UDP 5353，并检查客户端与网关之间是否有 VLAN、访客 Wi-Fi 或 AP 隔离。HTTP 代理 TCP 80 和管理 TCP 8082 也应按需允许局域网访问。mDNS 查询在同一网络链路传播，跨网段需要额外的 mDNS 转发设施。不要仅凭 Ubuntu 上 `curl media.local` 的结果判断外部客户端是否能解析：客户端还应执行 `curl --noproxy '*' http://media.local/`；Ubuntu 客户端需要系统解析器支持 mDNS。
-
-重置验证器：
+随后在客户端验证：
 
 ```sh
-docker exec -it <container> mdns-gateway user reset-2fa admin
+curl --noproxy '*' http://media.local/
 ```
 
-CLI 会询问确认并使原 TOTP 失效。下次打开登录页时，系统进入“重新绑定验证器”，输入账户名即可生成新二维码；绑定完成前，知道账户名且能访问后台的人也可抢先绑定，因此应只在可信本地网络执行重置并立即完成绑定。恢复码路径在验证成功后直接显示新二维码，内部使用一次性令牌，不要求用户再次输入。
+若绕过域名解析的代理请求成功，而客户端解析失败，检查以下项目：
 
-## 本地检查
+1. 启动日志 `mdns interface selected` 是否显示正确的局域网网卡和 IPv4。
+2. 防火墙是否允许 UDP 5353、TCP 80、管理端口及所需的 SSH 端口。
+3. 网关与客户端之间是否存在 VLAN、访客 Wi-Fi 或 AP 隔离；跨网段需要额外的 mDNS 转发设施。
+4. 客户端系统解析器是否支持 mDNS，尤其是 Linux 客户端。
 
-在有依赖下载权限的**客户端**执行 `sh scripts/check-local.sh`。脚本运行 Go 格式检查、`go vet`、Go 测试和 Vue 构建。执行 `sh build/build-local-image.sh` 编译本地测试镜像 `mdns-gateway:local`；执行 `sh scripts/check-container.sh` 会构建镜像并检查启动、健康接口和当前 OpenResty 配置。请将失败输出回传。局域网 mDNS 冲突和真实反向代理仍需在目标网络验收。云端发布是否成功以 GitHub Actions 运行结果和 GHCR 镜像为准。
+主机本地健康检查通过，不代表其他局域网客户端已能解析域名或访问代理。
 
-可配置项：`GATEWAY_LISTEN`、`GATEWAY_DATA_DIR`、`GATEWAY_OPENRESTY_BIN`、`GATEWAY_IPV4`、`GATEWAY_SESSION_TTL_SECONDS`、`GATEWAY_MDNS_PROBE_SECONDS`。多网卡主机应显式设置 `GATEWAY_IPV4`。
+### macOS Docker Desktop 无法访问后台
 
-## 状态与边界
+在 Docker Desktop 的 **Settings → Resources → Network** 中启用 **Enable host networking**，应用设置并重启。容器需要访问其他局域网主机时，还需允许 Docker Desktop 的 macOS“本地网络”权限。
 
-认证成功不会重置 IP 封禁历史；两次失败触发封禁，时长为 10、30、60、120、240 分钟，之后倍增。连续七天没有新的认证失败后会清零历史。封禁最长七天，以确保不存在永久封禁。Session 只保存在 Go 进程内存，重启即失效。
+完整 mDNS 组播功能应在目标 Linux Docker 主机和实际客户端上验证。Docker Desktop 后台可访问不能替代局域网验收。
 
-当前不包含 HTTPS、证书管理或全局限流。数据库不使用迁移版本号，也不自动升级旧表结构；如果现有 `gateway.db` 与当前程序不兼容，启动会明确报错。需要重新初始化时，先停止容器并自行移走旧数据库及其 WAL/SHM 文件，再启动新实例。使用相同数据卷运行两个网关实例不受支持。
+## 开发与发布
 
-## GitHub Actions 与镜像发布
+### 本地验证
 
-推送到 `main` 后，发布流程先检查 Go 格式、运行 Go vet / 测试并构建前端，再构建 `linux/amd64` 和 `linux/arm64` 镜像。两个架构均通过容器启动、健康接口和 OpenResty 配置检查后，将同一份镜像发布至 `ghcr.io/<owner>/<repository>:latest`，并保留 `sha-<完整提交SHA>` 标签。镜像路径自动转为小写。
+源码检查需要 Go 1.25、Node.js 22 和 npm；镜像检查需要 Docker。首次执行需能够下载依赖。以下命令均在项目根目录运行：
 
-推送 `v*` 标签会发布对应版本镜像；稳定标签同时更新 `latest`，包含 `-` 的预发布标签只发布版本及 SHA 标签。也可在 Actions 页面手动运行；选择 `main` 时更新 `latest`，其他分支只发布 SHA 标签。Pull Request 只执行 CI 检查，不发布镜像。发布任务串行执行，并使用 GitHub Actions 构建缓存。
+| 命令 | 用途 |
+| --- | --- |
+| `sh scripts/check-local.sh` | Go 格式、`go vet`、Go 测试和前端构建 |
+| `sh build/build-local-image.sh` | 构建本地镜像 `mdns-gateway:local` |
+| `sh scripts/check-container.sh` | 构建镜像并检查容器启动、健康接口和 OpenResty 配置 |
 
-发布使用仓库自带的 `GITHUB_TOKEN`，仅镜像发布任务授予 `packages: write`，无需配置额外密钥。仓库需要启用 Actions 并允许该任务写入 Packages；若同名 GHCR 包已经存在，应确保仓库有写入权限。首次发布后，如需匿名拉取，请在 GitHub Package 设置中将可见性改为 Public。
+容器检查默认使用主机网络和 TCP 8080。局域网解析、真实上游转发及客户端连接需在目标网络中单独验证。
 
-现有 `deploy/compose.yml` 仍用于本地源码构建。使用发布镜像时，将 `image` 改为 `ghcr.io/<owner>/<repository>:latest` 并移除 `build`，然后在 `deploy` 目录执行 `docker compose pull && docker compose up -d`。镜像发布不会自动更新已经运行的容器。
+### GitHub Actions
+
+发布镜像路径为 `ghcr.io/leapsea/mdns-gateway`，支持 `linux/amd64` 和 `linux/arm64`。
+
+| 触发方式 | 行为 |
+| --- | --- |
+| Pull Request | 检查源码、前端和镜像构建，不发布镜像 |
+| 推送到 `main` | 验证后发布 `latest` 和 `sha-<完整提交SHA>` |
+| 推送 `v*` 标签 | 发布版本标签及 SHA 标签；不含 `-` 的稳定标签同时更新 `latest` |
+| 手动运行 | 选择 `main` 时更新 `latest`，其他分支仅发布 SHA 标签 |
+
+发布流程先检查源码，再构建并检查两个架构；全部通过后推送同一份已检查镜像。发布串行执行，并使用 GitHub Actions 构建缓存。
+
+发布使用仓库的 `GITHUB_TOKEN`，仅发布任务具有 `packages: write`。仓库需启用 Actions，并允许该任务写入目标 GHCR 包；匿名拉取需要将包设为 Public。
+
+### 使用发布镜像
+
+在 `deploy/compose.yml` 中将 `image` 改为 `ghcr.io/leapsea/mdns-gateway:latest`，并删除 `build` 字段，再执行：
+
+```sh
+docker compose -f deploy/compose.yml pull
+docker compose -f deploy/compose.yml up -d --wait
+```
+
+新镜像发布不会自动更新已运行的容器。
+
+## 项目结构
+
+```text
+backend/
+├── cmd/mdns-gateway/    进程入口、CLI 与内嵌前端
+└── internal/
+    ├── api/            HTTP 路由、鉴权与统一响应
+    ├── auth/           TOTP、恢复码、会话与 IP 封禁
+    ├── config/         环境变量配置
+    ├── database/       SQLite 表结构与初始化
+    ├── mdns/           mDNS 广播、应答与冲突监测
+    ├── openresty/      配置生成、验证、发布与回退
+    └── sites/          站点模型与操作编排
+web/                    Vue 3 管理界面
+build/                  本地镜像构建入口
+deploy/                 Compose 与环境变量示例
+scripts/                源码、容器与网络检查
+docs/                   架构文档
+```
+
+站点变更沿 `API → Site Service → SQLite / mDNS / OpenResty` 流转。保存后生成完整候选配置，通过 `openresty -t` 后原子切换并重载；验证失败保留旧配置，重载失败回退上一份发布。
+
+启动时加载已发布配置，默认保留最近五份发布记录，并保护当前与上一份。详细设计见[工程架构](docs/ARCHITECTURE.md)。
