@@ -126,7 +126,7 @@ If the authenticator is unavailable, use a one-time recovery code in the sign-in
 If no recovery code is available, reset the account's authenticator through the CLI. Replace `admin` with the actual username:
 
 ```sh
-docker compose -f deploy/compose.yml exec mdns-gateway mdns-gateway user reset-2fa admin
+docker compose -f deploy/compose.yml exec mdns-gateway user reset-2fa admin
 ```
 
 After confirmation, the old TOTP and existing sessions become invalid. Open the sign-in dialog and enter the username to start binding again.

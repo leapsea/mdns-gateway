@@ -37,7 +37,19 @@ function showError(e: unknown) {
     closeEditor()
     phase.value = 'dashboard'
     error.value = '登录已失效，请重新登录后编辑。'
-  } else error.value = e instanceof Error && 'code' in e && e.code === 'PORT_IN_USE' ? '网关端口已被占用，请更换端口。' : e instanceof Error ? e.message : String(e)
+  } else {
+    const code = e instanceof Error && 'code' in e ? String(e.code) : ''
+    error.value = errorMessages[code] || (e instanceof Error ? e.message : String(e))
+  }
+}
+/** 认证错误码转为可操作提示；TOTP_NOT_CONFIGURED 表示 CLI 重置未生效，验证器仍处于绑定状态。 */
+const errorMessages: Record<string, string> = {
+  PORT_IN_USE: '网关端口已被占用，请更换端口。',
+  TOTP_NOT_CONFIGURED: '该账户的验证器仍处于绑定状态，CLI 重置未生效。请先在服务器执行重置命令并确认。',
+  AUTH_INVALID: '账户名或验证信息不正确。',
+  AUTH_BANNED: '认证失败次数过多，当前 IP 已被临时封禁，请稍后再试。',
+  TOTP_INVALID: '验证码不正确或绑定已过期，请重新生成二维码。',
+  RECOVERY_CODE_INVALID: '恢复码无效或已使用。',
 }
 async function run(action: () => Promise<void>) { busy.value = true; error.value = ''; try { await action() } catch (e) { showError(e) } finally { busy.value = false } }
 async function setQR(uri: string) { otpauthUrl.value = uri; qr.value = await QRCode.toDataURL(uri, { margin: 2, width: 200 }) }

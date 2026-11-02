@@ -106,7 +106,9 @@ func reset(ctx context.Context, service *auth.Service, username string) {
 	fmt.Printf("Reset TOTP for user %q? This invalidates the current TOTP. Continue? [y/N] ", username)
 	var answer string
 	_, _ = fmt.Scanln(&answer)
-	if strings.ToLower(answer) != "y" {
+	// 未确认时明确提示，避免误以为已重置而在 Web 端反复尝试绑定触发 IP 封禁。
+	if answer = strings.ToLower(strings.TrimSpace(answer)); answer != "y" && answer != "yes" {
+		fmt.Println("Cancelled. TOTP binding unchanged.")
 		return
 	}
 	if err := service.Reset2FA(ctx, username); err != nil {

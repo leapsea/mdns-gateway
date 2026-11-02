@@ -16,7 +16,9 @@ RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=0 GOOS=$TARGETOS
 
 FROM openresty/openresty:alpine
 COPY --from=backend /out/mdns-gateway /usr/local/bin/mdns-gateway
-RUN mkdir -p /data && chmod 700 /data
+# exec 不经过 ENTRYPOINT；提供 user 入口，使 `compose exec mdns-gateway user reset-2fa <name>` 直接调用账户 CLI。
+RUN printf '#!/bin/sh\nexec /usr/local/bin/mdns-gateway user "$@"\n' > /usr/local/bin/user && chmod 755 /usr/local/bin/user \
+    && mkdir -p /data && chmod 700 /data
 VOLUME ["/data"]
 EXPOSE 80 8080 5353/udp
 HEALTHCHECK --interval=30s --timeout=3s --start-period=15s CMD wget -q -O - http://127.0.0.1:8080/health || exit 1

@@ -391,6 +391,10 @@ func (s *Service) BeginRebind(ctx context.Context, username, rebindToken string)
 	var id int64
 	var enabled, cliAllowed bool
 	if err := s.DB.QueryRowContext(ctx, "SELECT id,totp_enabled,cli_rebind_allowed FROM users WHERE username=?", username).Scan(&id, &enabled, &cliAllowed); err != nil {
+		// 账户不存在按认证失败处理，避免 API 层把 ErrNoRows 映射为站点不存在。
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", "", errors.New("AUTH_INVALID")
+		}
 		return "", "", err
 	}
 	if enabled {

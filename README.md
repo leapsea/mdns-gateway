@@ -126,7 +126,7 @@ docker compose -f deploy/compose.yml logs -f --tail=50
 无可用恢复码时，通过 CLI 重置账户的验证器；将 `admin` 替换为实际账户名：
 
 ```sh
-docker compose -f deploy/compose.yml exec mdns-gateway mdns-gateway user reset-2fa admin
+docker compose -f deploy/compose.yml exec mdns-gateway user reset-2fa admin
 ```
 
 确认重置后，原 TOTP 和已有会话失效。下次打开登录窗口时，输入账户名即可开始重新绑定。
