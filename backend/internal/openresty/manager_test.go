@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +13,10 @@ import (
 	"mdns-gateway/internal/sites"
 )
 
-type fakeRunner struct{ validateError, reloadError error }
+type fakeRunner struct {
+	validateError, reloadError error
+	calls                      [][]string
+}
 
 func TestCommandRunnerReturnsAfterDaemonFork(t *testing.T) {
 	// 后台子进程保留标准输出；命令运行器应在启动命令退出后返回。
@@ -30,6 +34,7 @@ func TestCommandRunnerReturnsAfterDaemonFork(t *testing.T) {
 }
 
 func (f *fakeRunner) Run(_ context.Context, args ...string) error {
+	f.calls = append(f.calls, args)
 	if len(args) > 0 && args[0] == "-t" {
 		return f.validateError
 	}
@@ -100,6 +105,22 @@ func TestDuplicateServerNameIsRejected(t *testing.T) {
 	}
 }
 
+// HTTP 默认模板须支持升级与大文件流式上传，且长读超时仅属于 WEBSOCKET。
+func TestGenerateHTTPDefaults(t *testing.T) {
+	got := GenerateServer(sites.Site{Domain: "cloud.local", TargetHost: "192.0.2.20", TargetPort: 2020, Protocol: "HTTP"})
+	for _, part := range []string{"proxy_http_version 1.1;", "proxy_set_header Upgrade $http_upgrade;", "proxy_set_header Connection $connection_upgrade;", "client_max_body_size 0;", "proxy_request_buffering off;"} {
+		if !strings.Contains(got, part) {
+			t.Fatalf("missing %q in HTTP configuration", part)
+		}
+	}
+	if strings.Contains(got, "proxy_read_timeout") {
+		t.Fatal("HTTP configuration must keep the default read timeout")
+	}
+	if ws := GenerateServer(sites.Site{Domain: "chat.local", TargetHost: "192.0.2.10", TargetPort: 9000, Protocol: "WEBSOCKET"}); !strings.Contains(ws, "proxy_read_timeout 3600s;") {
+		t.Fatal("WEBSOCKET configuration missing extended read timeout")
+	}
+}
+
 func TestGenerateWebSocketAndSSH(t *testing.T) {
 	state := []sites.Site{
 		{Name: "Chat", Domain: "chat.local", TargetHost: "192.0.2.10", TargetPort: 9000, Protocol: "WEBSOCKET", Enabled: true, ConfigMode: "GENERATED"},
@@ -117,5 +138,57 @@ func TestGenerateWebSocketAndSSH(t *testing.T) {
 	state = append(state, sites.Site{Name: "Other", Domain: "other.local", TargetHost: "192.0.2.12", TargetPort: 22, ListenPort: 2222, Protocol: "SSH", Enabled: true, ConfigMode: "GENERATED"})
 	if _, err := Generate(state); err == nil || err.Error() != "PORT_IN_USE" {
 		t.Fatalf("duplicate SSH listener: %v", err)
+	}
+}
+
+// Restart 校验失败时不得停止现有进程；进程未运行时直接启动当前 Active。
+func TestRestartValidatesBeforeStopping(t *testing.T) {
+	runner := &fakeRunner{}
+	manager := NewWithRunner(t.TempDir(), runner)
+	candidate, _ := manager.BuildCandidate(nil)
+	if _, err := manager.Activate(context.Background(), candidate); err != nil {
+		t.Fatal(err)
+	}
+	runner.calls = nil
+	runner.validateError = errors.New("broken")
+	if err := manager.Restart(context.Background()); err == nil || manager.ApplyStatus() != "CONFIG_ERROR" {
+		t.Fatalf("invalid config restarted: %v", err)
+	}
+	if len(runner.calls) != 1 || runner.calls[0][0] != "-t" {
+		t.Fatalf("restart touched the running process: %v", runner.calls)
+	}
+	runner.calls, runner.validateError = nil, nil
+	if err := manager.Restart(context.Background()); err != nil || manager.ApplyStatus() != "HEALTHY" {
+		t.Fatalf("restart failed: %v", err)
+	}
+	if len(runner.calls) != 2 || runner.calls[1][0] != "-c" {
+		t.Fatalf("stopped process should be started directly: %v", runner.calls)
+	}
+}
+
+// 旧进程未在超时内退出时放弃启动，避免新 master 抢占同一监听端口。
+func TestRestartAbortsWhenPreviousProcessSurvives(t *testing.T) {
+	runner := &fakeRunner{}
+	root := t.TempDir()
+	manager := NewWithRunner(root, runner)
+	manager.StopTimeout = 200 * time.Millisecond
+	candidate, _ := manager.BuildCandidate(nil)
+	if _, err := manager.Activate(context.Background(), candidate); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "nginx.pid"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runner.calls = nil
+	if err := manager.Restart(context.Background()); err == nil {
+		t.Fatal("restart succeeded while previous process was alive")
+	}
+	for _, call := range runner.calls {
+		if call[0] == "-c" {
+			t.Fatalf("new process started before previous exit: %v", runner.calls)
+		}
+	}
+	if len(runner.calls) < 2 || runner.calls[1][0] != "-s" || runner.calls[1][1] != "stop" {
+		t.Fatalf("previous process not asked to stop: %v", runner.calls)
 	}
 }

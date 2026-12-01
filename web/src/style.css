@@ -62,6 +62,9 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .system-label { display: block; color: #758a96; font-size: 13px; margin-bottom: 16px; }
 .system-card strong { display: flex; align-items: center; gap: 9px; font-size: 20px; overflow-wrap: anywhere; }
 .system-card p { margin: 10px 0 0; color: #8a9aa3; font-size: 12px; }
+/* 运行状态卡片内的次级操作，与刷新按钮保持同一尺寸层级 */
+.restart-button { margin-top: 14px; font-size: 13px; padding: 7px 13px; }
+.restart-button:active:not(:disabled) { background: #e6f1f4; }
 .config-card { grid-column: span 2; }
 .config-card dl { margin: 20px 0 0; border-top: 1px solid #e9eff2; }
 .config-card dl div { display: flex; justify-content: space-between; gap: 16px; padding: 10px 0; border-bottom: 1px solid #edf1f3; font-size: 13px; }

@@ -53,6 +53,7 @@ func main() {
 		os.Exit(1)
 	}
 	proxy := openresty.New(cfg.DataDir+"/openresty", cfg.OpenRestyBin)
+	proxy.StopTimeout = cfg.OpenRestyStopTimeout
 	if err := proxy.Bootstrap(ctx); err != nil {
 		log.Error("openresty startup", "error", err)
 		os.Exit(1)

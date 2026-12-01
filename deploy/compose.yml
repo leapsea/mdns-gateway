@@ -1,6 +1,6 @@
 services:
   mdns-gateway:
-    image: mdns-gateway:local
+    image: ghcr.io/leapsea/mdns-gateway:latest
     build: ..
     network_mode: host
     restart: unless-stopped

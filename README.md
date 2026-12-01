@@ -77,6 +77,7 @@ docker compose -f deploy/compose.yml logs -f --tail=50
 
 - 域名格式为 `<名称>.local`，解析结果为网关的局域网 IPv4。
 - HTTP / WebSocket 统一使用网关 TCP 80，支持自动生成或自定义 OpenResty 配置。
+- 自动生成的 HTTP 配置已支持协议升级（WebSocket）、不限上传大小并流式转发请求体；WebSocket 协议额外将读超时延长至 1 小时。
 - SSH 仅支持自动配置。监听端口需避开 TCP 80、管理端口及其他启用站点的监听端口；认证和主机密钥由目标 SSH 服务提供。
 - 已启用站点的卡片主体可点击。HTTP / WebSocket 在新标签页打开；SSH 使用 `ssh://` 链接，需要系统配置对应客户端。停用站点不提供跳转。
 
@@ -101,6 +102,7 @@ docker compose -f deploy/compose.yml logs -f --tail=50
 | `GATEWAY_IPV4` | 空 | mDNS 网卡 IPv4 |
 | `GATEWAY_SESSION_TTL_SECONDS` | `43200` | 会话有效期，单位为秒，默认 12 小时 |
 | `GATEWAY_MDNS_PROBE_SECONDS` | `2` | mDNS 冲突探测超时，单位为秒 |
+| `GATEWAY_OPENRESTY_STOP_SECONDS` | `10` | 在运行状态页重启 OpenResty 时，等待旧进程退出的上限，单位为秒 |
 
 ### 网络端口
 

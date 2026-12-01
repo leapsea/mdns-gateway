@@ -16,7 +16,7 @@
 
 ## 4. 核心模型与数据流
 
-`Site` 包含域名、目标主机和端口、协议、启用状态及 `GENERATED/CUSTOM` 模式。HTTP/WebSocket 通过域名在 80 端口分流，WebSocket 配置 Upgrade 转发；SSH 使用独立的网关 TCP 监听端口和 OpenResty stream 代理。SSH 监听端口必须避开管理端口和其他启用的 SSH 站点，且不支持自定义 HTTP 配置。`SiteService.Save` 顺序为：输入校验 → mDNS 冲突探测 → 完整 Candidate 生成与验证 → SQLite Desired 提交 → 原子发布与 reload → mDNS 注册更新。失败的 Candidate 不进入 Active。删除先验证删除后的完整配置，再发布，随后删除数据库记录。
+`Site` 包含域名、目标主机和端口、协议、启用状态及 `GENERATED/CUSTOM` 模式。HTTP/WebSocket 通过域名在 80 端口分流，生成配置统一支持 Upgrade 转发（`$connection_upgrade`）、`client_max_body_size 0` 与 `proxy_request_buffering off`，WebSocket 额外设置 1 小时读超时；SSH 使用独立的网关 TCP 监听端口和 OpenResty stream 代理。SSH 监听端口必须避开管理端口和其他启用的 SSH 站点，且不支持自定义 HTTP 配置。`SiteService.Save` 顺序为：输入校验 → mDNS 冲突探测 → 完整 Candidate 生成与验证 → SQLite Desired 提交 → 原子发布与 reload → mDNS 注册更新。失败的 Candidate 不进入 Active。删除先验证删除后的完整配置，再发布，随后删除数据库记录。
 
 登录通过 `AuthService` 查询加密的 TOTP Secret；成功后创建进程内 Session。CLI 重置将账户标记为可用用户名重新绑定，并递增认证代数；API 每次验证 Session 时对照数据库代数，使独立 CLI 进程重置后旧会话立即失效。恢复码重置不会开启用户名绑定，验证后使用一次性令牌直接进入新二维码。认证失败记录真实客户端 IP 和事件。相同 IP 每两次失败进入下一封禁等级；连续七天无失败清零。
 

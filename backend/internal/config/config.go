@@ -14,16 +14,19 @@ type Config struct {
 	SessionTTL       time.Duration
 	MDNSProbeTimeout time.Duration
 	GatewayIPv4      string
+	// OpenRestyStopTimeout 是手动重启时等待旧进程退出的上限。
+	OpenRestyStopTimeout time.Duration
 }
 
 func Load() Config {
 	return Config{
-		ListenAddr:       get("GATEWAY_LISTEN", ":8080"),
-		DataDir:          get("GATEWAY_DATA_DIR", "/data"),
-		OpenRestyBin:     get("GATEWAY_OPENRESTY_BIN", "openresty"),
-		SessionTTL:       seconds("GATEWAY_SESSION_TTL_SECONDS", 12*3600),
-		MDNSProbeTimeout: seconds("GATEWAY_MDNS_PROBE_SECONDS", 2),
-		GatewayIPv4:      os.Getenv("GATEWAY_IPV4"),
+		ListenAddr:           get("GATEWAY_LISTEN", ":8080"),
+		DataDir:              get("GATEWAY_DATA_DIR", "/data"),
+		OpenRestyBin:         get("GATEWAY_OPENRESTY_BIN", "openresty"),
+		SessionTTL:           seconds("GATEWAY_SESSION_TTL_SECONDS", 12*3600),
+		MDNSProbeTimeout:     seconds("GATEWAY_MDNS_PROBE_SECONDS", 2),
+		GatewayIPv4:          os.Getenv("GATEWAY_IPV4"),
+		OpenRestyStopTimeout: seconds("GATEWAY_OPENRESTY_STOP_SECONDS", 10),
 	}
 }
 

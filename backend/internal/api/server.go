@@ -127,6 +127,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/system/openresty", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, map[string]string{"activeVersion": s.Proxy.ActiveVersion(), "runtime": s.Proxy.RuntimeStatus(), "applyStatus": s.Proxy.ApplyStatus()}, nil)
 	})
+	// 重启代理会中断现有连接，仅允许已登录会话执行。
+	mux.HandleFunc("POST /api/v1/system/openresty/restart", s.secure(s.restartProxy))
 	mux.HandleFunc("GET /api/v1/system/version", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, map[string]string{"version": "v0.1.0"}, nil)
 	})
@@ -487,6 +489,16 @@ func (s *Server) resetConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, 200, result, nil)
+}
+func (s *Server) restartProxy(w http.ResponseWriter, r *http.Request) {
+	session, _ := s.Auth.GetSession(bearer(r))
+	if err := s.Proxy.Restart(r.Context()); err != nil {
+		s.Log.Error("openresty restart", "username", session.Username, "error", err)
+		failure(w, err)
+		return
+	}
+	s.Log.Info("openresty restart", "username", session.Username)
+	respond(w, 200, map[string]string{"runtime": s.Proxy.RuntimeStatus(), "applyStatus": s.Proxy.ApplyStatus()}, nil)
 }
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	var desired, activeDesired int64

@@ -77,6 +77,7 @@ After signing in, click **添加站点** (Add site) and enter a name, domain, pr
 
 - Domains use the format `<name>.local` and resolve to the gateway's LAN IPv4 address.
 - HTTP / WebSocket share TCP port 80 on the gateway and support generated or custom OpenResty configuration.
+- Generated HTTP configuration supports protocol upgrades (WebSocket), removes the upload size limit, and streams request bodies. The WebSocket protocol additionally extends the read timeout to one hour.
 - SSH supports generated configuration only. Its listening port must not conflict with TCP port 80, the management port, or another enabled site's listening port. The upstream SSH service handles authentication and host keys.
 - Click the body of an enabled site card to access it. HTTP / WebSocket open in a new tab; SSH uses an `ssh://` link and requires a configured system handler. Disabled sites have no access link.
 
@@ -101,6 +102,7 @@ These are application defaults. Compose sets `GATEWAY_LISTEN` to `:<GATEWAY_HTTP
 | `GATEWAY_IPV4` | Empty | IPv4 address of the mDNS interface |
 | `GATEWAY_SESSION_TTL_SECONDS` | `43200` | Session lifetime in seconds; 12 hours by default |
 | `GATEWAY_MDNS_PROBE_SECONDS` | `2` | mDNS conflict probe timeout in seconds |
+| `GATEWAY_OPENRESTY_STOP_SECONDS` | `10` | Maximum wait, in seconds, for the previous OpenResty process to exit when restarting from the status page |
 
 ### Network ports
 

@@ -160,6 +160,13 @@ function requestCloseEditor() { if (!busy.value) closeEditor() }
 function save() { if (busy.value || !store.isAuthenticated) return; run(async () => { const site = form.value; await api<Site>(site.id ? `/sites/${site.id}` : '/sites', site.id ? 'PUT' : 'POST', site, store.token); closeEditor(); await store.refresh() }) }
 function remove(site: Site) { if (busy.value || !store.isAuthenticated || !confirm(`删除 ${site.domain}？`)) return; run(async () => { await api(`/sites/${site.id}`, 'DELETE', undefined, store.token); await store.refresh() }) }
 function resetConfig() { if (!confirm('恢复默认配置后，当前自定义配置将不再使用。')) return; form.value.configMode = 'GENERATED'; form.value.customConfig = ''; customVisible.value = false }
+/** 重启 OpenResty 会短暂中断所有转发连接，需二次确认；结果以刷新后的运行状态为准。 */
+const restarting = ref(false)
+function restartProxy() {
+  if (busy.value || !store.isAuthenticated || !confirm('重启 OpenResty 会短暂中断所有 HTTP / SSH 转发连接，确定继续？')) return
+  restarting.value = true
+  run(async () => { try { await api('/system/openresty/restart', 'POST', {}, store.token) } finally { restarting.value = false; await store.refresh() } })
+}
 function logout() { if (busy.value) return; run(async () => { try { await api('/auth/logout', 'POST', {}, store.token) } finally { store.signOut(); closeEditor(); recoveryCodes.value = []; phase.value = 'dashboard' } }) }
 </script>
 
@@ -230,7 +237,7 @@ function logout() { if (busy.value) return; run(async () => { try { await api('/
       <section v-else class="system-grid" aria-label="系统运行状态">
         <article class="system-card"><span class="system-label">数据库</span><strong><i class="dot" :class="{ warn: store.status?.database !== 'OK' }"></i>{{ store.status?.database || '读取中' }}</strong><p>站点与认证数据</p></article>
         <article class="system-card"><span class="system-label">mDNS</span><strong><i class="dot" :class="{ warn: store.status?.mdns !== 'OK' }"></i>{{ store.status?.mdns || '读取中' }}</strong><p>本地网络广播</p></article>
-        <article class="system-card"><span class="system-label">OpenResty</span><strong><i class="dot" :class="{ warn: store.status?.openrestyRuntime !== 'HEALTHY' }"></i>{{ store.status?.openrestyRuntime || '读取中' }}</strong><p>代理运行状态</p></article>
+        <article class="system-card"><span class="system-label">OpenResty</span><strong><i class="dot" :class="{ warn: store.status?.openrestyRuntime !== 'HEALTHY' }"></i>{{ store.status?.openrestyRuntime || '读取中' }}</strong><p>代理运行状态</p><button v-if="store.isAuthenticated" type="button" class="restart-button" :disabled="busy" @click="restartProxy">{{ restarting ? '重启中…' : '重启服务' }}</button></article>
         <article class="system-card config-card"><span class="system-label">配置发布</span><strong>{{ store.status?.configPending ? '待应用' : store.status?.openrestyApply || '读取中' }}</strong><dl><div><dt>当前 Release</dt><dd>{{ store.status?.activeRelease || '—' }}</dd></div><div><dt>目标版本</dt><dd>{{ store.status?.desiredVersion ?? '—' }}</dd></div><div><dt>应用版本</dt><dd>{{ store.status?.openrestyActive || '—' }}</dd></div></dl></article>
         <article class="system-card version-card"><span class="system-label">网关版本</span><strong>{{ store.status?.version || '—' }}</strong></article>
       </section>

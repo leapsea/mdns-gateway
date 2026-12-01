@@ -51,12 +51,19 @@ type Manager struct {
 	runner    Runner
 	mu        sync.Mutex
 	lastApply string
+	// StopTimeout 是重启时等待旧 master 退出的上限；超时则放弃启动，避免端口冲突。
+	StopTimeout time.Duration
 }
 
+// defaultStopTimeout 仅在调用方未注入配置时生效。
+const defaultStopTimeout = 10 * time.Second
+
 func New(root, binary string) *Manager {
-	return &Manager{root: root, runner: commandRunner{binary: binary}}
+	return &Manager{root: root, runner: commandRunner{binary: binary}, StopTimeout: defaultStopTimeout}
 }
-func NewWithRunner(root string, runner Runner) *Manager { return &Manager{root: root, runner: runner} }
+func NewWithRunner(root string, runner Runner) *Manager {
+	return &Manager{root: root, runner: runner, StopTimeout: defaultStopTimeout}
+}
 
 func (m *Manager) CurrentConfig() string { return filepath.Join(m.root, "current", "nginx.conf") }
 
@@ -147,11 +154,18 @@ func GenerateServer(site sites.Site) string {
 	if site.Protocol == "SSH" {
 		return fmt.Sprintf("server {\n    listen %d;\n    proxy_pass %s;\n    proxy_connect_timeout 5s;\n    proxy_timeout 24h;\n}", site.ListenPort, net.JoinHostPort(site.TargetHost, fmt.Sprint(site.TargetPort)))
 	}
-	upgrade := ""
+	// HTTP 默认支持协议升级与大文件流式上传；$connection_upgrade 保证普通请求仍发送 Connection: close。
+	// WEBSOCKET 仅额外延长读超时，适配长连接空闲期。
+	timeout := ""
 	if site.Protocol == "WEBSOCKET" {
-		upgrade = "        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $connection_upgrade;\n        proxy_read_timeout 3600s;\n"
+		timeout = "        proxy_read_timeout 3600s;\n"
 	}
-	return fmt.Sprintf("server {\n    listen 80;\n    server_name %s;\n\n    location / {\n        proxy_pass http://%s;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n%s    }\n}", site.Domain, net.JoinHostPort(site.TargetHost, fmt.Sprint(site.TargetPort)), upgrade)
+	return fmt.Sprintf("server {\n    listen 80;\n    server_name %s;\n\n    location / {\n        proxy_pass http://%s;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $connection_upgrade;\n        client_max_body_size 0;\n        proxy_request_buffering off;\n%s    }\n}", site.Domain, net.JoinHostPort(site.TargetHost, fmt.Sprint(site.TargetPort)), timeout)
+	// upgrade := ""
+	// if site.Protocol == "WEBSOCKET" {
+	// 	upgrade = "        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $connection_upgrade;\n        proxy_read_timeout 3600s;\n"
+	// }
+	// return fmt.Sprintf("server {\n    listen 80;\n    server_name %s;\n\n    location / {\n        proxy_pass http://%s;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n%s    }\n}", site.Domain, net.JoinHostPort(site.TargetHost, fmt.Sprint(site.TargetPort)), upgrade)
 }
 
 func (m *Manager) Validate(ctx context.Context, candidate string) error {
@@ -262,21 +276,100 @@ func (m *Manager) Stop(ctx context.Context) error {
 	return err
 }
 
+// Restart 先校验当前 Active 配置再停止旧进程，校验失败时保持现有进程不动。
+// 与 Activate 共用临界区，避免重启与配置发布交错；进程未运行时等同于启动。
+func (m *Manager) Restart(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, err := os.Stat(m.CurrentConfig()); err != nil {
+		return err
+	}
+	if err := m.runner.Run(ctx, "-t", "-c", m.CurrentConfig()); err != nil {
+		m.lastApply = "CONFIG_ERROR"
+		return err
+	}
+	if pid, ok := m.runningPID(); ok {
+		if err := m.runner.Run(ctx, "-s", "stop", "-c", m.CurrentConfig()); err != nil {
+			return err
+		}
+		if err := m.waitExit(ctx, pid, m.StopTimeout); err != nil {
+			return err
+		}
+	}
+	if err := m.runner.Run(ctx, "-c", m.CurrentConfig()); err != nil {
+		m.lastApply = "RELOAD_ERROR"
+		slog.Error("openresty restart failed", "error", err)
+		return err
+	}
+	m.lastApply = "HEALTHY"
+	slog.Info("openresty restarted", "release", m.ActiveVersion())
+	return nil
+}
+
+// waitExit 轮询旧 master 是否退出；监听端口在退出前不会释放。
+func (m *Manager) waitExit(ctx context.Context, pid int, timeout time.Duration) error {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for m.processAlive(pid) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return errors.New("OPENRESTY_RELOAD_FAILED: previous process did not exit")
+		case <-tick.C:
+		}
+	}
+	return nil
+}
+
+// processAlive 判断旧 master 是否仍在运行。
+// 容器内网关是 PID 1，守护化的 OpenResty 退出后会成为本进程的僵尸子进程，kill(pid, 0) 仍返回成功；
+// 因此先尝试非阻塞回收（非子进程时返回 ECHILD，忽略），并以 nginx 退出时删除 pid 文件作为补充信号。
+func (m *Manager) processAlive(pid int) bool {
+	var status syscall.WaitStatus
+	if reaped, _ := syscall.Wait4(pid, &status, syscall.WNOHANG, nil); reaped == pid {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(m.root, "nginx.pid")); errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	return syscall.Kill(pid, 0) == nil
+}
+
+// runningPID 读取 pid 文件并探测进程存活；调用方负责加锁。
+func (m *Manager) runningPID() (int, bool) {
+	data, err := os.ReadFile(filepath.Join(m.root, "nginx.pid"))
+	if err != nil {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, syscall.Kill(pid, 0) == nil
+}
+
 func (m *Manager) RuntimeStatus() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	data, err := os.ReadFile(filepath.Join(m.root, "nginx.pid"))
-	if err != nil {
-		return "STOPPED"
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		return "STOPPED"
-	}
-	if err := syscall.Kill(pid, 0); err != nil {
+	if _, ok := m.runningPID(); !ok {
 		return "STOPPED"
 	}
 	return "HEALTHY"
+	// data, err := os.ReadFile(filepath.Join(m.root, "nginx.pid"))
+	// if err != nil {
+	// 	return "STOPPED"
+	// }
+	// pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	// if err != nil {
+	// 	return "STOPPED"
+	// }
+	// if err := syscall.Kill(pid, 0); err != nil {
+	// 	return "STOPPED"
+	// }
+	// return "HEALTHY"
 }
 
 func (m *Manager) ApplyStatus() string { m.mu.Lock(); defer m.mu.Unlock(); return m.lastApply }

@@ -117,7 +117,7 @@ func TestDashboardGuestCannotEditOrReadPrivateData(t *testing.T) {
 			{http.MethodPost, "/sites/config/preview"}, {http.MethodGet, "/sites/1"},
 			{http.MethodGet, "/sites/1/config"}, {http.MethodPut, "/sites/1/config"},
 			{http.MethodPost, "/sites/1/config/validate"}, {http.MethodPost, "/sites/1/config/reset"},
-			{http.MethodGet, "/auth/me"},
+			{http.MethodGet, "/auth/me"}, {http.MethodPost, "/system/openresty/restart"},
 		} {
 			response := dashboardRequest(handler, route.method, route.path, token, "{}")
 			if response.Code != http.StatusUnauthorized {
