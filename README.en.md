@@ -110,7 +110,7 @@ These are application defaults. Compose sets `GATEWAY_LISTEN` to `:<GATEWAY_HTTP
 | --- | --- |
 | TCP 80 | HTTP / WebSocket proxy |
 | TCP 8082 | Default Compose management port; configurable |
-| UDP 5353 | mDNS multicast |
+| UDP 5353 | mDNS multicast; queries from ephemeral ports (such as the Android system resolver) receive unicast responses |
 | Per-site TCP port | SSH forwarding |
 
 ## Accounts and data

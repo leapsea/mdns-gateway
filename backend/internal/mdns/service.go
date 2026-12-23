@@ -13,7 +13,22 @@ import (
 	"mdns-gateway/internal/sites"
 )
 
-const multicastAddr = "224.0.0.251:5353"
+const (
+	multicastAddr = "224.0.0.251:5353"
+	multicastPort = 5353
+	recordTTL     = 120
+	// legacyTTL 遵循 RFC 6762 §6.7：传统查询方不跟踪组播更新，缓存时间须不超过 10 秒。
+	legacyTTL = 10
+
+	typeA    = 1
+	typeAAAA = 28
+	typeNSEC = 47
+	typeANY  = 255
+	classIN  = 1
+	classANY = 255
+	// topBit 在问题中表示希望单播应答（QU），在记录中表示独占记录（cache-flush）。
+	topBit = 0x8000
+)
 
 type Service struct {
 	ip        net.IP
@@ -238,21 +253,22 @@ func (s *Service) serve(ctx context.Context, conn *net.UDPConn) {
 	buf := make([]byte, 1500)
 	dst, _ := net.ResolveUDPAddr("udp4", multicastAddr)
 	for {
-		n, _, err := conn.ReadFromUDP(buf)
+		n, src, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			return
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		for _, q := range questions(buf[:n]) {
-			s.mu.RLock()
-			active := s.domains[q] && !s.conflicts[q]
-			s.mu.RUnlock()
-			if active {
-				_, _ = conn.WriteToUDP(response(q, s.ip), dst)
-			}
-		}
+		s.respond(conn, buf[:n], src, dst)
+		// for _, q := range questions(buf[:n]) {
+		// 	s.mu.RLock()
+		// 	active := s.domains[q] && !s.conflicts[q]
+		// 	s.mu.RUnlock()
+		// 	if active {
+		// 		_, _ = conn.WriteToUDP(response(q, s.ip), dst)
+		// 	}
+		// }
 		for _, a := range answers(buf[:n]) {
 			s.mu.Lock()
 			newConflict := false
@@ -277,6 +293,37 @@ func (s *Service) serve(ctx context.Context, conn *net.UDPConn) {
 	}
 }
 
+// respond 按查询来源选择应答方式。源端口不是 5353 的查询方（如 Android 系统解析器）不监听组播组，
+// 只能收到发往其源端口的单播应答；完整 mDNS 客户端仍使用组播，QU 查询额外收到一份单播。
+func (s *Service) respond(conn *net.UDPConn, packet []byte, src, group *net.UDPAddr) {
+	// 应答报文也可能携带问题段，不能当作查询处理。
+	if len(packet) < 12 || packet[2]&0x80 != 0 {
+		return
+	}
+	var active []query
+	unicast := false
+	s.mu.RLock()
+	for _, q := range questions(packet) {
+		if s.domains[q.name] && !s.conflicts[q.name] {
+			active = append(active, q)
+			unicast = unicast || q.class&topBit != 0
+		}
+	}
+	s.mu.RUnlock()
+	if len(active) == 0 {
+		return
+	}
+	if src.Port != multicastPort {
+		_, _ = conn.WriteToUDP(legacyResponse(binary.BigEndian.Uint16(packet), active, s.ip), src)
+		return
+	}
+	payload := multicastResponse(active, s.ip)
+	if unicast {
+		_, _ = conn.WriteToUDP(payload, src)
+	}
+	_, _ = conn.WriteToUDP(payload, group)
+}
+
 func encodeName(domain string) []byte {
 	var out []byte
 	for _, p := range strings.Split(domain, ".") {
@@ -291,14 +338,70 @@ func question(domain string) []byte {
 	b = append(b, encodeName(domain)...)
 	return append(b, 0, 1, 0, 1)
 }
-func response(domain string, ip net.IP) []byte { return responseTTL(domain, ip, 120) }
+func response(domain string, ip net.IP) []byte { return responseTTL(domain, ip, recordTTL) }
 func responseTTL(domain string, ip net.IP, ttl uint32) []byte {
+	b := responseHeader(0, 0, 1, 0)
+	return append(b, addressRecord(domain, ip, classIN|topBit, ttl)...)
+}
+
+// multicastResponse 对 A 查询返回地址；对 AAAA 查询以 NSEC 声明该名称仅有 A 记录，避免客户端等待超时。
+func multicastResponse(queries []query, ip net.IP) []byte {
+	var records []byte
+	for _, q := range queries {
+		if q.typ == typeAAAA {
+			records = append(records, nsecRecord(q.name, classIN|topBit, recordTTL)...)
+		} else {
+			records = append(records, addressRecord(q.name, ip, classIN|topBit, recordTTL)...)
+		}
+	}
+	return append(responseHeader(0, 0, len(queries), 0), records...)
+}
+
+// legacyResponse 生成传统 DNS 形式的应答：回显查询 ID 与问题，且不设置 cache-flush 位。
+// 传统解析器以空 Answer 段判断无数据，因此 NSEC 放在 Authority 段。
+func legacyResponse(id uint16, queries []query, ip net.IP) []byte {
+	var echoed, answers, authority []byte
+	answerCount, authorityCount := 0, 0
+	for _, q := range queries {
+		echoed = append(echoed, encodeName(q.name)...)
+		echoed = binary.BigEndian.AppendUint16(echoed, q.typ)
+		echoed = binary.BigEndian.AppendUint16(echoed, q.class&^topBit)
+		if q.typ == typeAAAA {
+			authority = append(authority, nsecRecord(q.name, classIN, legacyTTL)...)
+			authorityCount++
+		} else {
+			answers = append(answers, addressRecord(q.name, ip, classIN, legacyTTL)...)
+			answerCount++
+		}
+	}
+	b := append(responseHeader(id, len(queries), answerCount, authorityCount), echoed...)
+	return append(append(b, answers...), authority...)
+}
+
+func responseHeader(id uint16, questionCount, answerCount, authorityCount int) []byte {
 	b := make([]byte, 12)
+	binary.BigEndian.PutUint16(b, id)
 	binary.BigEndian.PutUint16(b[2:], 0x8400)
-	binary.BigEndian.PutUint16(b[6:], 1)
-	b = append(b, encodeName(domain)...)
-	b = append(b, 0, 1, 0x80, 1, byte(ttl>>24), byte(ttl>>16), byte(ttl>>8), byte(ttl), 0, 4)
-	return append(b, ip.To4()...)
+	binary.BigEndian.PutUint16(b[4:], uint16(questionCount))
+	binary.BigEndian.PutUint16(b[6:], uint16(answerCount))
+	binary.BigEndian.PutUint16(b[8:], uint16(authorityCount))
+	return b
+}
+func addressRecord(domain string, ip net.IP, class uint16, ttl uint32) []byte {
+	return record(domain, typeA, class, ttl, ip.To4())
+}
+
+// nsecRecord 的类型位图仅包含 A（窗口 0、长度 1、位 1）。
+func nsecRecord(domain string, class uint16, ttl uint32) []byte {
+	return record(domain, typeNSEC, class, ttl, append(encodeName(domain), 0, 1, 0x40))
+}
+func record(domain string, typ, class uint16, ttl uint32, data []byte) []byte {
+	b := encodeName(domain)
+	b = binary.BigEndian.AppendUint16(b, typ)
+	b = binary.BigEndian.AppendUint16(b, class)
+	b = binary.BigEndian.AppendUint32(b, ttl)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(data)))
+	return append(b, data...)
 }
 
 func readName(packet []byte, offset int) (string, int, bool) {
@@ -339,20 +442,29 @@ func readName(packet []byte, offset int) (string, int, bool) {
 	}
 	return "", 0, false
 }
-func questions(packet []byte) []string {
+
+type query struct {
+	name       string
+	typ, class uint16
+}
+
+// questions 只返回网关能够答复的地址类问题；class 保留 QU 位供应答方式判断。
+func questions(packet []byte) []query {
 	if len(packet) < 12 {
 		return nil
 	}
 	count := int(binary.BigEndian.Uint16(packet[4:]))
 	offset := 12
-	var out []string
+	var out []query
 	for i := 0; i < count && i < 100; i++ {
 		name, next, ok := readName(packet, offset)
 		if !ok || next+4 > len(packet) {
 			return out
 		}
-		if binary.BigEndian.Uint16(packet[next:]) == 1 {
-			out = append(out, name)
+		q := query{name, binary.BigEndian.Uint16(packet[next:]), binary.BigEndian.Uint16(packet[next+2:])}
+		class := q.class &^ topBit
+		if (q.typ == typeA || q.typ == typeAAAA || q.typ == typeANY) && (class == classIN || class == classANY) {
+			out = append(out, q)
 		}
 		offset = next + 4
 	}

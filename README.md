@@ -110,7 +110,7 @@ docker compose -f deploy/compose.yml logs -f --tail=50
 | --- | --- |
 | TCP 80 | HTTP / WebSocket 代理 |
 | TCP 8082 | Compose 默认管理端口，可配置 |
-| UDP 5353 | mDNS 组播 |
+| UDP 5353 | mDNS 组播；对临时端口发起的查询（如 Android 系统解析器）单播应答 |
 | 每站点指定的 TCP 端口 | SSH 转发 |
 
 ## 账户与数据
